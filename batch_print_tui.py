@@ -2,7 +2,7 @@
 """Batch PDF/image printing TUI.
 
 Defaults:
-- Printer: HP_LaserJet_Pro_MFP_4104_FA9053@HP24FBE3FA9053.local
+- Printer: last used printer from log; if no log/empty, first available printer
 - Page size: A5 (toggle A4)
 - Directory: current working directory
 - Files: all PDF and image files found under the selected directory
@@ -14,14 +14,17 @@ import curses
 import os
 import subprocess
 import tempfile
-import sys
+import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
-DEFAULT_PRINTER = "HP_LaserJet_Pro_MFP_4104_FA9053@HP24FBE3FA9053.local"
+DEFAULT_PRINTER_FALLBACK = "HP_LaserJet_Pro_MFP_4104_FA9053@HP24FBE3FA9053.local"
 PAGE_SIZES = ["A5", "A4"]
 SUPPORTED_EXTS = {".pdf", ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".gif", ".webp"}
+LOG_PATH = Path.home() / ".cache" / "batch_print_tui" / "print.log"
+SEND_INTERVAL_SEC = 0.5
 
 
 def find_printable_files(root: Path) -> List[Path]:
@@ -33,9 +36,143 @@ def find_printable_files(root: Path) -> List[Path]:
     return sorted(set(files), key=lambda x: str(x.relative_to(root)).lower())
 
 
+def list_all_printers() -> List[str]:
+    names: List[str] = []
+    # Prefer lpstat -e (lists all destinations/classes)
+    try:
+        proc = subprocess.run(["lpstat", "-e"], capture_output=True, text=True)
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                name = line.strip()
+                if name:
+                    names.append(name)
+    except Exception:
+        pass
+    if not names:
+        try:
+            proc = subprocess.run(["lpstat", "-a"], capture_output=True, text=True)
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    parts = line.split()
+                    if parts:
+                        names.append(parts[0].strip())
+        except Exception:
+            pass
+    # Deduplicate while preserving order
+    seen = set()
+    out = []
+    for n in names:
+        if n not in seen:
+            seen.add(n)
+            out.append(n)
+    return out
+
+
+def get_printer_statuses() -> dict[str, str]:
+    statuses: dict[str, str] = {}
+    try:
+        proc = subprocess.run(["lpstat", "-p"], capture_output=True, text=True)
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                # examples:
+                # printer NAME is idle.  enabled since ...
+                # printer NAME disabled since ...
+                parts = line.split()
+                if len(parts) >= 4 and parts[0] == "printer":
+                    name = parts[1]
+                    lower = line.lower()
+                    if "disabled" in lower:
+                        statuses[name] = "disabled"
+                    elif "idle" in lower:
+                        statuses[name] = "idle"
+                    elif "processing" in lower:
+                        statuses[name] = "processing"
+                    else:
+                        statuses[name] = "unknown"
+    except Exception:
+        pass
+    return statuses
+
+
+def get_system_default_printer() -> Optional[str]:
+    try:
+        proc = subprocess.run(["lpstat", "-d"], capture_output=True, text=True)
+        if proc.returncode == 0:
+            # "system default destination: NAME" or "no system default destination"
+            for line in proc.stdout.splitlines():
+                if ":" in line:
+                    _, val = line.split(":", 1)
+                    val = val.strip()
+                    if val and "no system default" not in line.lower():
+                        return val
+    except Exception:
+        pass
+    return None
+
+
+def read_last_used_printer(log_path: Path) -> Optional[str]:
+    try:
+        if not log_path.exists():
+            return None
+        # Read last non-empty line efficiently enough for small logs
+        lines = log_path.read_text(errors="ignore").splitlines()
+        for line in reversed(lines):
+            line = line.strip()
+            if not line:
+                continue
+            # format: ts \t printer=... \t size=... \t file=... \t status=... \t msg=...
+            for part in line.split("\t"):
+                part = part.strip()
+                if part.startswith("printer="):
+                    val = part[len("printer="):].strip()
+                    if val:
+                        return val
+            # fallback: if old/simple format, ignore
+        return None
+    except Exception:
+        return None
+
+
+def append_log(log_path: Path, printer: str, page_size: str, file_path: Path, ok: bool, msg: str) -> None:
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().isoformat(timespec="seconds")
+        status = "ok" if ok else "fail"
+        # keep message single-line
+        clean_msg = " ".join(str(msg).split())
+        line = f"{ts}\tprinter={printer}\tpagesize={page_size}\tfile={file_path}\tstatus={status}\tmsg={clean_msg}\n"
+        with log_path.open("a", encoding="utf-8") as f:
+            f.write(line)
+    except Exception:
+        # Logging must not break printing
+        pass
+
+
+def pick_default_printer(printers: List[str], statuses: dict[str, str], last_used: Optional[str]) -> str:
+    if last_used and last_used in printers:
+        return last_used
+    # If no log/empty, default to an available printer
+    # Prefer enabled/idle printers
+    for name in printers:
+        if statuses.get(name) == "idle":
+            return name
+    for name in printers:
+        if statuses.get(name) not in ("disabled",):
+            return name
+    # Prefer system default if present
+    sys_default = get_system_default_printer()
+    if sys_default and sys_default in printers:
+        return sys_default
+    if printers:
+        return printers[0]
+    return DEFAULT_PRINTER_FALLBACK
+
+
 @dataclass
 class AppState:
-    printer: str = DEFAULT_PRINTER
+    printers: List[str] = field(default_factory=list)
+    printer_statuses: dict[str, str] = field(default_factory=dict)
+    printer: str = DEFAULT_PRINTER_FALLBACK
     page_size: str = "A5"
     directory: Path = field(default_factory=lambda: Path.cwd())
     files: List[Path] = field(default_factory=list)
@@ -44,6 +181,26 @@ class AppState:
     top: int = 0
     status: str = "就绪。"
     last_result: List[str] = field(default_factory=list)
+    log_scroll: int = 0  # 0 = follow tail; positive = lines scrolled up from tail
+    log_path: Path = LOG_PATH
+
+    def refresh_printers(self, prefer_log: bool = False) -> None:
+        self.printers = list_all_printers()
+        self.printer_statuses = get_printer_statuses()
+        last_used = read_last_used_printer(self.log_path)
+        chosen = pick_default_printer(self.printers, self.printer_statuses, last_used)
+        if prefer_log:
+            self.printer = chosen
+        else:
+            # Keep current selection if still valid
+            if self.printer not in self.printers:
+                self.printer = chosen
+        # If no printers discovered, keep fallback but show it
+        if not self.printers:
+            self.printers = [self.printer]
+        # Ensure printer is in list
+        if self.printer not in self.printers:
+            self.printers.insert(0, self.printer)
 
     def refresh_files(self) -> None:
         self.files = find_printable_files(self.directory)
@@ -54,6 +211,17 @@ class AppState:
             self.status = f"未在 {self.directory} 下找到可打印文件（PDF/图片）。"
         else:
             self.status = f"找到 {len(self.files)} 个可打印文件（默认全选）。"
+
+    def cycle_printer(self, step: int = 1) -> None:
+        if not self.printers:
+            self.printers = [self.printer]
+        if self.printer not in self.printers:
+            self.printers.insert(0, self.printer)
+        idx = self.printers.index(self.printer)
+        self.printer = self.printers[(idx + step) % len(self.printers)]
+        st = self.printer_statuses.get(self.printer, "")
+        suffix = f" ({st})" if st else ""
+        self.status = f"已选择打印机: {self.printer}{suffix}"
 
     def toggle_page_size(self) -> None:
         i = PAGE_SIZES.index(self.page_size) if self.page_size in PAGE_SIZES else 0
@@ -86,6 +254,11 @@ class AppState:
         target = not all(self.selected)
         self.selected = [target] * len(self.files)
         self.status = "已全选。" if target else "已全部取消选择。"
+
+    def scroll_log(self, delta: int, visible_lines: int) -> None:
+        # delta > 0 means scroll up (older), delta < 0 scroll down (newer)
+        max_offset = max(0, len(self.last_result) - max(1, visible_lines))
+        self.log_scroll = max(0, min(max_offset, self.log_scroll + delta))
 
 
 def prompt_input(stdscr: "curses.window", prompt: str, initial: str = "") -> Optional[str]:
@@ -210,38 +383,56 @@ def build_print_cmd(printer: str, page_size: str, path: Path) -> List[str]:
     return cmd
 
 
-def print_files(state: AppState) -> List[str]:
-    results = []
+def print_files(state: AppState, on_update=None) -> List[str]:
+    results: List[str] = []
     chosen = [(p, i) for i, (p, sel) in enumerate(zip(state.files, state.selected), start=1) if sel]
     if not chosen:
         return ["没有选中任何文件。"]
+
+    def emit(line: str) -> None:
+        results.append(line)
+        if on_update:
+            on_update(results)
+
     for idx, (path, _) in enumerate(chosen, start=1):
+        emit(f"[{idx}/{len(chosen)}] 准备: {path.name}")
         to_print, tmp_path, warn = prepare_for_print(path, state.page_size)
         if warn:
-            results.append(f"[{idx}/{len(chosen)}] 注意 {path.name}: {warn}")
+            emit(f"[{idx}/{len(chosen)}] 注意 {path.name}: {warn}")
         cmd = build_print_cmd(state.printer, state.page_size, to_print)
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True)
         except Exception as e:
-            results.append(f"[{idx}/{len(chosen)}] 失败 {path.name}: {e}")
+            msg = str(e)
+            emit(f"[{idx}/{len(chosen)}] 失败 {path.name}: {msg}")
+            append_log(state.log_path, state.printer, state.page_size, path, False, msg)
             if tmp_path and tmp_path.exists():
                 try:
                     tmp_path.unlink()
                 except Exception:
                     pass
+            if idx < len(chosen):
+                time.sleep(SEND_INTERVAL_SEC)
             continue
+
         if proc.returncode == 0:
             msg = proc.stdout.strip() or "已提交"
-            results.append(f"[{idx}/{len(chosen)}] 成功 {path.name}: {msg}")
+            emit(f"[{idx}/{len(chosen)}] 成功 {path.name}: {msg}")
+            append_log(state.log_path, state.printer, state.page_size, path, True, msg)
         else:
             err = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
-            results.append(f"[{idx}/{len(chosen)}] 失败 {path.name}: {err}")
-            results.append(f"    命令: {' '.join(cmd)}")
+            emit(f"[{idx}/{len(chosen)}] 失败 {path.name}: {err}")
+            emit(f"    命令: {' '.join(cmd)}")
+            append_log(state.log_path, state.printer, state.page_size, path, False, err)
+
         if tmp_path and tmp_path.exists():
             try:
                 tmp_path.unlink()
             except Exception:
                 pass
+
+        if idx < len(chosen):
+            time.sleep(SEND_INTERVAL_SEC)
     return results
 
 
@@ -267,10 +458,17 @@ def _safe_addnstr(win: "curses.window", y: int, x: int, s: str, n: int, attr: in
         pass
 
 
+def printer_label(state: AppState) -> str:
+    st = state.printer_statuses.get(state.printer)
+    if st:
+        return f"{state.printer} [{st}]"
+    return state.printer
+
+
 def draw(stdscr: "curses.window", state: AppState) -> None:
     stdscr.erase()
     h, w = stdscr.getmaxyx()
-    if h < 10 or w < 40:
+    if h < 12 or w < 40:
         _safe_addnstr(stdscr, 0, 0, "窗口太小，请放大终端。", max(0, w - 1))
         stdscr.refresh()
         return
@@ -279,20 +477,20 @@ def draw(stdscr: "curses.window", state: AppState) -> None:
     _safe_addnstr(stdscr, 0, 0, title.center(max(0, w - 1), "=")[: max(0, w - 1)], max(0, w - 1), curses.A_BOLD)
 
     info_lines = [
-        f"打印机 : {state.printer}",
+        f"打印机 : {printer_label(state)}  (c切换, 共{len(state.printers)}台)",
         f"纸张   : {state.page_size}  (s 切换 A4/A5)",
         f"目录   : {state.directory}",
-        f"文件数 : {len(state.files)}  已选: {sum(state.selected)}",
+        f"文件数 : {len(state.files)}  已选: {sum(state.selected)}  间隔: {int(SEND_INTERVAL_SEC*1000)}ms",
     ]
     for i, line in enumerate(info_lines, start=1):
         _safe_addnstr(stdscr, i, 0, line, max(0, w - 1))
 
     help_y = 1 + len(info_lines)
-    help_line = "↑/↓移动  空格选择  a全选/全不选  d改目录  s切换纸张  p打印  r刷新  q退出"
+    help_line = "↑/↓移动 空格选择 a全选 d改目录 c切换打印机 l列表 s纸张 p打印 r刷新 [/]日志滚动 q退出"
     _safe_addnstr(stdscr, help_y, 0, help_line, max(0, w - 1), curses.A_DIM)
 
     list_y = help_y + 2
-    footer_h = 5
+    footer_h = 7
     view_h = max(1, h - list_y - footer_h)
     _safe_addnstr(stdscr, list_y - 1, 0, " 可打印文件列表 (PDF/图片) ".ljust(max(0, w - 1), "-"), max(0, w - 1))
 
@@ -318,10 +516,23 @@ def draw(stdscr: "curses.window", state: AppState) -> None:
         pass
     _safe_addnstr(stdscr, status_y + 1, 0, f"状态: {state.status}", max(0, w - 1))
 
-    # show last few result lines
-    max_lines = h - (status_y + 2)
-    for i, line in enumerate(state.last_result[-max_lines:]):
-        y = status_y + 2 + i
+    # scrollable log area
+    log_title_y = status_y + 2
+    max_lines = h - (log_title_y + 1)
+    if max_lines < 1:
+        stdscr.refresh()
+        return
+    total = len(state.last_result)
+    max_offset = max(0, total - max_lines)
+    offset = min(state.log_scroll, max_offset)
+    state.log_scroll = offset
+    start_idx = max(0, total - max_lines - offset)
+    end_idx = max(0, total - offset)
+    visible = state.last_result[start_idx:end_idx]
+    pos = "跟随" if offset == 0 else f"上滚{offset}行"
+    _safe_addnstr(stdscr, log_title_y, 0, f"打印信息(可滚动,{pos}, {len(visible)}/{total}):", max(0, w - 1), curses.A_DIM)
+    for i, line in enumerate(visible[: max(0, h - (log_title_y + 1))]):
+        y = log_title_y + 1 + i
         if y >= h:
             break
         _safe_addnstr(stdscr, y, 0, line, max(0, w - 1))
@@ -333,14 +544,23 @@ def run(stdscr: "curses.window") -> None:
     curses.curs_set(0)
     stdscr.keypad(True)
     state = AppState()
+    state.refresh_printers(prefer_log=True)
     state.refresh_files()
+    last_used = read_last_used_printer(state.log_path)
+    if last_used and last_used in state.printers:
+        state.status = f"已从日志选择上次打印机: {state.printer}。找到 {len(state.files)} 个可打印文件（默认全选）。"
+    elif not state.log_path.exists() or (state.log_path.exists() and state.log_path.stat().st_size == 0):
+        state.status = f"未找到日志，默认使用可用打印机: {state.printer}。找到 {len(state.files)} 个可打印文件（默认全选）。"
+    else:
+        state.status = f"日志中的上次打印机不可用，已默认: {state.printer}。找到 {len(state.files)} 个可打印文件（默认全选）。"
 
     while True:
         draw(stdscr, state)
         ch = stdscr.get_wch()
         h, _ = stdscr.getmaxyx()
         list_y = 1 + 4 + 2
-        view_h = max(1, h - list_y - 5)
+        view_h = max(1, h - list_y - 7)
+        log_lines = max(1, h - (h - 7 + 3))
 
         if ch in ("q", "Q"):
             return
@@ -359,12 +579,36 @@ def run(stdscr: "curses.window") -> None:
             state.toggle_all()
         elif ch in ("s", "S"):
             state.toggle_page_size()
+        elif ch in ("c", "C"):
+            state.cycle_printer(1)
+        elif ch in ("l", "L"):
+            state.last_result = []
+            state.last_result.append(f"打印机列表（共 {len(state.printers)} 台，当前: {state.printer}）:")
+            for n in state.printers:
+                mark = "*" if n == state.printer else " "
+                st = state.printer_statuses.get(n, "")
+                st_txt = f" [{st}]" if st else ""
+                state.last_result.append(f" {mark} {n}{st_txt}")
+            if not state.log_path.exists() or state.log_path.stat().st_size == 0:
+                state.last_result.append(f"日志: {state.log_path} (无/空，将默认使用可用打印机)")
+            else:
+                last = read_last_used_printer(state.log_path)
+                state.last_result.append(f"日志: {state.log_path}")
+                state.last_result.append(f"上次使用打印机: {last or '(无法解析)'}")
+            state.log_scroll = 0
+            state.status = "已列出所有打印机。"
         elif ch in ("r", "R"):
+            state.refresh_printers()
             state.refresh_files()
+            state.status = f"已刷新。打印机 {len(state.printers)} 台，文件 {len(state.files)} 个。"
+        elif ch in ("[", "{"):
+            state.scroll_log(1, log_lines)
+        elif ch in ("]", "}"):
+            state.scroll_log(-1, log_lines)
         elif ch in ("d", "D"):
             new_dir = prompt_input(stdscr, "目录路径: ", str(state.directory))
             if new_dir is None:
-                state.status = "已取消目录修改."
+                state.status = "已取消目录修改。"
             elif new_dir == "":
                 state.status = "目录未更改。"
             else:
@@ -383,14 +627,22 @@ def run(stdscr: "curses.window") -> None:
             if selected_count == 0:
                 state.status = "没有选中任何文件，无法打印。"
                 state.last_result = []
+                state.log_scroll = 0
                 continue
             state.status = f"正在打印 {selected_count} 个文件到 {state.printer} ({state.page_size})..."
             state.last_result = []
+            state.log_scroll = 0
             draw(stdscr, state)
-            state.last_result = print_files(state)
+
+            def on_update(lines: List[str]) -> None:
+                state.last_result = list(lines)
+                # keep following tail unless user scrolled up
+                draw(stdscr, state)
+
+            state.last_result = print_files(state, on_update=on_update)
             ok = sum(1 for line in state.last_result if " 成功 " in line)
             fail = sum(1 for line in state.last_result if " 失败 " in line)
-            state.status = f"打印完成：成功 {ok}，失败 {fail}，共 {len(state.last_result)}。"
+            state.status = f"打印完成：成功 {ok}，失败 {fail}，共 {len(state.last_result)} 条日志。"
         elif ch in ("g",):
             state.move_cursor(-10**9, view_h)
         elif ch in ("G",):
